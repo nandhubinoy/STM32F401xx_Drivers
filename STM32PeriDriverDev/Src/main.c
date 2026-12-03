@@ -21,6 +21,7 @@
 
 #include "stm32f401xx_gpio.h"
 #include "stm32f401xx_usart.h"
+#include "stm32f401xx_spi.h"
 
 #if !defined(__SOFT_FP__) && defined(__ARM_FP)
   #warning "FPU is not initialized, but the project is compiling for an FPU. Please initialize the FPU before use."
@@ -30,6 +31,72 @@
 void delay(void)
 {
     for (__vol uint32_t i = 0; i < 500000; i++);
+}
+
+/*
+ * SDA: PB7
+ * SCL: PB6
+ */
+void I2C1_GPIOInit(void)
+{
+	GPIO_Handle_t I2CPins;
+	I2CPins.pGPIOx = GPIOB;
+	I2CPins.GPIO_PinConfig.GPIO_PinAltFunction = 4;
+	I2CPins.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_ALTFN;
+	I2CPins.GPIO_PinConfig.GPIO_PinOPType = GPIO_OPEN_DRAIN;
+	I2CPins.GPIO_PinConfig.GPIO_PinPuPdControl = GPIO_PIN_PU;
+	I2CPins.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_HIGH;
+
+	GPIO_PeripheralClkControl(GPIOB, ENABLE);
+
+	I2CPins.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_8;
+	GPIO_Init(&I2CPins);
+
+	I2CPins.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_9;
+	GPIO_Init(&I2CPins);
+}
+I2C_Handle_t I2CHandle;
+void I2C1_Init(void)
+{
+	I2CHandle.pI2Cx = I2C1;
+	I2CHandle.I2C_Config.FastModeDutyCycle 	= 	I2C_FM_DUTY_2;
+	I2CHandle.I2C_Config.I2C_AckControl 	= 	I2C_ACK_ENABLE;
+	I2CHandle.I2C_Config.I2C_DeviceAddr		=	0x61;
+	I2CHandle.I2C_Config.I2C_SCLSpeed 		= 	I2C_SCL_SPEED_SM;
+
+}
+/*
+PB12: NSS
+PB13: SCK
+PB14: MISO
+PB15: MOSI
+ */
+void gpioForSPI2(void)
+{
+	GPIO_Handle_t gpioforspi;
+	gpioforspi.pGPIOx = GPIOB;
+	gpioforspi.GPIO_PinConfig.GPIO_PinAltFunction = 5;
+	gpioforspi.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_ALTFN;
+	gpioforspi.GPIO_PinConfig.GPIO_PinPuPdControl = GPIO_NO_PUPD;
+	gpioforspi.GPIO_PinConfig.GPIO_PinOPType = GPIO_PUSH_PULL;
+	gpioforspi.GPIO_PinConfig.GPIO_PinSpeed = GPIO_SPEED_HIGH;
+
+	GPIO_PeripheralClkControl(GPIOB, ENABLE);
+
+	gpioforspi.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_13;
+	GPIO_Init(&gpioforspi);
+
+	gpioforspi.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_14;
+	GPIO_Init(&gpioforspi);
+
+	gpioforspi.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_15;
+	GPIO_Init(&gpioforspi);
+
+	gpioforspi.GPIO_PinConfig.GPIO_PinMode = GPIO_MODE_OUT;
+	gpioforspi.GPIO_PinConfig.GPIO_PinNumber = GPIO_PIN_12;
+	GPIO_Init(&gpioforspi);
+
+	GPIO_WritetoOutputPin(GPIOB, 12, SET);
 }
 
 /*
@@ -72,6 +139,132 @@ void USART2_Init(void)
 	USART_PeripheralControl(usart_test.pUSARTx, ENABLE);
 
 }
+/* I2C */
+// 1. Allocate the Handle globally (NOT inside main!) so the ISR can access it
+I2C_Handle_t g_I2C1Handle;
+
+// 2. Pre-allocated static buffer (Rule: No stack destruction / no malloc)
+static uint8_t txBuffer[7] = {0x00, 0x10, 0x15, 0x04, 0x19, 0x08, 0x26};
+// 3. The Actual Hardware ISRs (Names must match startup_stm32f401retx.s)
+void I2C1_EV_IRQHandler(void)
+{
+    I2C_EV_IRQHandling(&g_I2C1Handle);
+}
+
+void I2C1_ER_IRQHandler(void)
+{
+    I2C_ER_IRQHandling(&g_I2C1Handle);
+}
+
+// 4. Bottom-Half Notification Callback
+void I2C_ApplicationEventCallback(I2C_Handle_t *pI2CHandle, uint8_t AppEv)
+{
+    if(AppEv == I2C_EV_TX_CMPLT)
+    {
+        // Transfer finished! Signal main loop or RTOS task
+    }
+    else if(AppEv == I2C_ERROR_AF)
+    {
+        // NACK received! Handle failure
+    }
+}
+int main()
+{
+	uint8_t regAddr = 0;
+	uint8_t seconds = 0;
+	// Buffer to start the RTC clock: [Byte 0 = Reg Addr 0x00, Byte 1 = Data 0x00]
+	/*
+	 * Clock Halt (CH) ബിറ്റ് & BCD ഫോർമാറ്റ്: പുതിയതായി വാങ്ങുന്ന DS1307 പോലെയുള്ള RTC മൊഡ്യൂളുകളിൽ,
+	 * ബാറ്ററി ലാഭിക്കാൻ വേണ്ടി 0x00 (Seconds) രജിസ്റ്ററിലെ 7-ാമത്തെ ബിറ്റ് (Bit 7 - CH) ഡിഫോൾട്ടായി 1 ആയിരിക്കും.
+	 * ഇത് 1 ആണെങ്കിൽ ക്ലോക്ക് ഓടില്ല (seconds വാല്യൂ മാറാതെ നിൽക്കും).
+	 * അതുപോലെ RTC സമയം സൂക്ഷിക്കുന്നത് BCD (Binary Coded Decimal) ഫോർമാറ്റിലാണ്
+	 * ആ ക്ലോക്ക് സ്റ്റാർട്ട് ചെയ്യിക്കാൻ വേണ്ടി, 0x00 എന്ന രജിസ്റ്ററിലേക്ക് 0x00 എന്ന വാല്യൂ തന്നെ നമ്മൾ ആദ്യം Write ചെയ്യണം.
+	 */
+	uint8_t startClkBuf[2] = {0x00, 0x00};
+
+	// 1. Init GPIO pins (AF04)
+	I2C1_GPIOInit();
+
+	// 2. I2C1 Initialization
+	I2C1_Init();
+
+	I2C_Init(&I2CHandle);
+
+	// 3. Clear Clock Halt (CH) bit by writing 0x00 into register 0x00 (2 bytes total)
+	I2C_MainSendData(&I2CHandle, startClkBuf, 2, 0x68, I2C_DISABLE_SR);
+	while(1)
+	{
+		// Step A: Point RTC back to register 0x00 (with Repeated Start enabled)
+		I2C_MainSendData(&I2CHandle, &regAddr, 1, 0x68, I2C_ENABLE_SR);
+
+		// Step B: Read 1 byte from register 0x00 (with Repeated Start disabled -> sends STOP)
+		I2C_MainReceiveData(&I2CHandle, &seconds, 1, 0x68, I2C_DISABLE_SR);	}
+
+	return 0;
+}
+/* SPI
+int main()
+{
+		// 1. Initialize GPIO pins (AF5)
+	    gpioForSPI2();
+
+	    // 2. Initialize SPI2 (Master, Mode 0, etc.)
+	    // (Assuming you created an SPI_Handle_t and called SPI_Init)
+	    SPI_Handle_t spi2Handle;
+	    spi2Handle.pSPIx = SPI2;
+	    spi2Handle.SPI_Config.SPI_BusConfig = SPI_BUS_CONFIG_FD;
+	    spi2Handle.SPI_Config.SPI_DFF = SPI_DFF_8BITS;
+	    spi2Handle.SPI_Config.SPI_CPHA = SPI_CPHA_FIRST;
+	    spi2Handle.SPI_Config.SPI_CPOL = SPI_CPOL_LOW;
+	    spi2Handle.SPI_Config.SPI_SSM = SPI_SSM_EN;
+	    spi2Handle.SPI_Config.SPI_DeviceMode = SPI_DEVICE_MODE_MASTER;
+	    spi2Handle.SPI_Config.SPI_SclkSpeed = SPI_SCLK_SPEED_DIV64;
+
+	    SPI_PeripheralClkControl(SPI2, ENABLE);
+
+	    SPI_Init(&spi2Handle);
+
+	    // Force internal NSS signal HIGH to prevent Mode Fault
+	    SPI2->CR1 |= (1 << 8); // Sets the SSI bit
+
+	    // 3. Enable the SPI peripheral
+	    SPI_PeripheralControl(SPI2, ENABLE);
+
+	    // Variables for our BMP sensor
+	    uint8_t address = 0xD0 | 0x80;
+	    uint8_t chipID = 0;
+
+	    // USART Communication
+		char msg[] = "Address of BMP sensor: \r\n";
+		char addrmsg[] = "Command: \r\n";
+		USART2_GPIOInit();
+		USART_PeripheralClkControl(USART2, ENABLE);
+		USART2_Init();
+		USART_SendData(&usart_test,(uint8_t*)msg, strlen(msg));
+		GPIO_WritetoOutputPin(GPIOB, 12, RESET);
+	    while(1)
+	    {
+	    	GPIO_WritetoOutputPin(GPIOB, 12, RESET);
+		    // 4. Send the address
+		    SPI_SendData(SPI2, &address, 1);
+		    //USART_SendData(&usart_test,(uint8_t*)addrmsg, strlen(addrmsg));
+		    //USART_SendData(&usart_test, &address, 1);
+		    //delay();
+		    // 5. Receive the Chip ID
+		    SPI_ReceiveData(SPI2, &chipID,1);
+		    //while(!(SPI2->SR  & SPI_RXNE_FLAG));
+		    //delay();
+		    GPIO_WritetoOutputPin(GPIOB, 12, SET);	// Put the sensor back to sleep
+		    //chipID = (uint8_t)SPI2->DR;
+
+		    USART_SendData(&usart_test, &chipID, 1);
+
+		    delay();
+	    }
+	return 0;
+}
+*/
+/*	USART
 int main()
 {
 	uint8_t index = 0;
@@ -93,44 +286,15 @@ int main()
 		char reply_header[] = "Reply: ";
 		USART_SendData(&usart_test, (uint8_t*)reply_header, strlen(reply_header));
 		USART_SendData(&usart_test,(uint8_t*)rxBuffer, strlen(rxBuffer));
-/*
+
 		while(1)
 		{
-			USART_ReceiveData(&usart_test, &rx_Byte, 1);
 
-			if(rx_Byte == '\r'  || rx_Byte == '\n')
-			{
-				rxBuffer[index] = '\0';
-				// Send a newline to the terminal to move down a line
-				char newline[] = "\r\n";
-				USART_SendData(&usart_test, (uint8_t*)newline, strlen(newline));
-
-				// Send the reply prefix
-				char reply_header[] = "Reply: ";
-				USART_SendData(&usart_test, (uint8_t*)reply_header, strlen(reply_header));
-
-				// Send the actual command back
-				USART_SendData(&usart_test, (uint8_t*)rxBuffer, strlen(rxBuffer));
-
-				index = 0;
-			}
-			else
-			{
-				USART_ReceiveData(&usart_test, &rx_Byte, 1);
-				if(index < 9)
-				{
-					rxBuffer[index] = rx_Byte;
-					index++;
-				}
-
-			}
 		}
-*/
-		//USART_SendData(usart_test,(uint8_t*)rxMsg, strlen(rxMsg));
-
 	delay();
 	return 0;
 }
+*/
 /*
 int main(void)
 {

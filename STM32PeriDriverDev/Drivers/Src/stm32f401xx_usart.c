@@ -196,33 +196,35 @@ void USART_Init(USART_Handle_t *pUSARTHandle)
 void USART_SendData(USART_Handle_t *pUSARTHandle, uint8_t *pTxBuffer, uint32_t len)
 {
 	uint16_t *pdata;
-	for(uint32_t i = 0; i < len; i++)
+	while(len > 0)
 	{
 
 		//	Wait until TXE flag is set
-		while(!(pUSARTHandle->pUSARTx->SR & (1 << 7)));
+		while(!(pUSARTHandle->pUSARTx->SR & USART_FLAG_TXE));
 
 		//Check for word length = 9
 		if(pUSARTHandle->USART_PinConfig.USART_WordLength == USART_WORDLEN_9BITS)
 		{
-			pdata = (uint16_t*)pTxBuffer;
-			pUSARTHandle->pUSARTx->DR = (*pdata & (uint16_t)0x01FF);
-
 			if(pUSARTHandle->USART_PinConfig.USART_ParityControl == USART_PARITY_DISABLE)
 			{
-                // No parity: 9 data bits, increment by 2
+				// No parity: 9 data bits, increment by 2
+				pUSARTHandle->pUSARTx->DR = (*(uint16_t*)pTxBuffer & (uint16_t)0x01FF);
 				pTxBuffer += 2;
+				len -= (len >= 2) ? 2 : 1; // Safeguard against odd byte lengths
 			}
 			else
 			{
 				// Parity used: 8 data bits + 1 parity
+				pUSARTHandle->pUSARTx->DR = (*pTxBuffer & 0xFF);
 				pTxBuffer++;
+				len--;
 			}
 		}
 		else	// if 8-bit data
 		{
 			pUSARTHandle->pUSARTx->DR = *pTxBuffer & (uint8_t)0xFF;
 			pTxBuffer++; // Move to the next byte for the next loop iteration
+			len--;
 		}
 
 	}
@@ -233,20 +235,22 @@ void USART_SendData(USART_Handle_t *pUSARTHandle, uint8_t *pTxBuffer, uint32_t l
 
 void USART_ReceiveData(USART_Handle_t *pUSARTHandle, uint8_t *pRxBuffer, uint32_t len)
 {
-	for(uint32_t i = 0; i < len; i++)
+	while(len > 0)
 	{
-		while(!(pUSARTHandle->pUSARTx->SR & (USART_FLAG_RXNE)));
+		while(!(pUSARTHandle->pUSARTx->SR & USART_FLAG_RXNE));
 		if(pUSARTHandle->USART_PinConfig.USART_WordLength == USART_WORDLEN_9BITS)
 		{
 			if(pUSARTHandle->USART_PinConfig.USART_ParityControl == USART_PARITY_DISABLE)
 			{
 				(*(uint16_t*)pRxBuffer) = (uint16_t)(pUSARTHandle->pUSARTx->DR & 0x1FF);
 				pRxBuffer+=2;
+				len -= (len >= 2) ? 2 : 1;
 			}
 			else
 			{
 				*pRxBuffer = (uint8_t)(pUSARTHandle->pUSARTx->DR & 0xFF);
 				pRxBuffer++;
+				len--;
 			}
 		}
 		else	// 8-bit Reception
@@ -255,30 +259,56 @@ void USART_ReceiveData(USART_Handle_t *pUSARTHandle, uint8_t *pRxBuffer, uint32_
 			{
 				*pRxBuffer = (uint8_t)(pUSARTHandle->pUSARTx->DR & (uint8_t)0xFF);
 				pRxBuffer++;
+				len--;
 			}
 			else
 			{
 				*pRxBuffer = (uint8_t)(pUSARTHandle->pUSARTx->DR & (uint8_t)0x7F);
 				pRxBuffer++;
+				len--;
 			}
 
 		}
 
 	}
 }
+void USARTReceiveString(USART_Handle_t *pUSARTHandle, char* str, uint8_t buff_size)
+{
+    if (buff_size == 0 || str == !str) return;
 
+    char ch;
+    uint8_t i = 0;
+
+    while (i + 1 < buff_size)
+    {
+        while (!(pUSARTHandle->pUSARTx->SR & USART_FLAG_RXNE));
+        ch = (char)(pUSARTHandle->pUSARTx->DR & 0xFF);
+
+        // Break on Carriage Return or Line Feed
+        if (ch == '\r' || ch == '\n')
+        {
+            // If \r arrived and was followed immediately by \n,
+            // optionally peek/clear or handle at terminal config level.
+            break;
+        }
+
+        str[i++] = ch;
+    }
+    str[i] = '\0';
+}
+/*
 void USARTReceiveString(USART_Handle_t *pUSARTHandle, char* str, uint8_t buff_size)
 {
 	char ch;
 	uint8_t i=0;// index
 	while(1)
 	{
-		 while(!((pUSARTHandle->pUSARTx->SR) & (1 << USART_SR_RXNE)));// wait till data received in buffer
+		 while(!(pUSARTHandle->pUSARTx->SR & USART_FLAG_RXNE));// wait till data received in buffer
 		ch= pUSARTHandle->pUSARTx->DR;// read received data
 
-		if(ch=='\n')
+		if(ch == '\r' || ch == '\n')
 		{
-			break;
+		    break;
 		}
 		if(i+1 < buff_size)// prevent buffer overflow
 		{
@@ -290,3 +320,4 @@ void USARTReceiveString(USART_Handle_t *pUSARTHandle, char* str, uint8_t buff_si
 	}
 	str[i]='\0';
 }
+*/
